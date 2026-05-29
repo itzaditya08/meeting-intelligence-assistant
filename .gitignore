@@ -1,0 +1,16 @@
+# Environments & Cache
+venv/
+__pycache__/
+.env
+*.swp
+/home/hf_cache/
+
+# Node & Frontend
+node_modules/
+frontend/node_modules/
+
+# Data & Logs
+backend/data/
+model.log
+server.log
+tunnel.log
