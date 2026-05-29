@@ -80,54 +80,77 @@ Here are actual queries the system successfully handles based on the provided da
 # 🏗️ Architecture decisions
 
 ---
-
-## Decision 1: Deploying a Self-Healing Monolith via Bash over Docker
+## Decision 1: Running the AI and the Web Server Completely Separately
 
 ### The Obvious Alternative
 
-Containerizing the app with Docker.
+Loading the HuggingFace model directly inside the FastAPI web server code.
 
 ### Why I didn't
 
-JarvisLabs GPU instances utilize Docker under the hood, and running nested Docker containers for heavily GPU-dependent tasks (like `vLLM`) introduces unnecessary overhead and complex port mapping.
+If you put a massive AI model and a web server in the exact same process, the entire app freezes while the AI is "thinking".
 
-Instead, I engineered a `deploy.sh` script that enforces idempotency.
+If it takes the AI 10 seconds to read a PDF, the whole website stops responding to clicks or uploads during that time.
 
-It detects if the ephemeral `/root` storage was wiped by a server pause, auto-restores system tools (`apt` and `dpkg`), explicitly maps to the Python `venv`, and routes the heavy model weights to the persistent `/home` drive.
+To solve this, I completely separated them.
 
-This optimizes cloud costs while keeping the app stateful.
+I used `vLLM` to run the AI as its own background engine on a separate port. The FastAPI server just talks to it like an external API.
+
+This keeps the web UI lightning-fast and responsive, even while the GPU is maxed out.
 
 ---
 
-## Decision 2: vLLM for Model Serving over HuggingFace Transformers
+## Decision 2: Unified Vector Space vs. Siloed Data
 
-### The Obvious Alternative
+### What I decided
 
-Loading the model directly via standard transformers pipelines inside the FastAPI app.
+I chose to extract the text from the PDFs and transcribe the meeting audio, embedding both into a single `ChromaDB` vector database with metadata tags (`type: audio`, `type: slide`), rather than keeping them in separate databases.
 
-### Why I didn't
+### Why (Not the obvious alternative)
 
-Standard HF pipelines block the event loop and are highly inefficient with GPU memory.
+The obvious route is to query the PDF and the video separately.
 
-By decoupling the model and serving it via `vLLM` on a dedicated local port, I utilized `PagedAttention` for high-throughput batching.
+However, the problem statement requires answering cross-modal questions (e.g., *"What did the speaker say about the budget on slide 4?"*).
 
-This prevents the FastAPI backend from bottlenecking during heavy transcription and vectorization tasks.
+If the data is siloed, the AI struggles to connect the dots.
+
+By putting everything into one unified semantic space, the retrieval system can pull a slide chunk and an audio chunk simultaneously, allowing the LLM to easily reason across different modalities.
 
 ---
 
-## Decision 3: Synchronized Environment Variables over Hardcoding
+## Decision 3: Extracting Audio via FFmpeg vs. Processing Raw Video Directly
 
-### The Obvious Alternative
+### What I decided
 
-Hardcoding ports (`5000`, `8000`) into the bash script and Python files.
+Before sending the meeting data to the AI for transcription, I used `FFmpeg` on the backend to strip out just the audio track as a lightweight file.
 
-### Why I didn't
+### Why (Not the obvious alternative)
 
-I forced the Bash deployment script to parse the Python backend's `.env` file before executing.
+The obvious alternative is to pass the entire `500MB .mp4` video file directly into the multimodal model to figure out what was said.
 
-This ensures that the Cloudflare tunnel, Uvicorn server, and `vLLM` engine are dynamically and perfectly aligned.
+However, doing that consumes massive amounts of GPU memory and drastically slows down processing.
 
-If a port conflict arises on the host machine, changing a single variable in the `.env` file cascades through the entire architecture safely.
+By extracting just the audio track first, I reduced the payload size by over `90%`.
+
+This allows the transcription phase to happen instantly, reserving the heavy video-processing power strictly for visual queries.
+
+---
+
+## Decision 4: Recursive Text Chunking vs. Fixed-Length Chunking
+
+### What I decided
+
+When breaking down the meeting transcripts and slide text for the `ChromaDB` vector database, I used LangChain's `RecursiveCharacterTextSplitter` instead of splitting the text into fixed `500-word` blocks.
+
+### Why (Not the obvious alternative)
+
+The easiest way to chunk data for RAG is to just cut it every `500 words`.
+
+But if you do that, the cut often happens right in the middle of a sentence or a crucial bullet point, destroying the context.
+
+The recursive splitter is smarter—it looks for natural breaking points like double newlines (`\n\n`) or the end of a paragraph.
+
+This ensures that when the AI pulls a chunk of data to answer a question, it receives a complete, coherent thought rather than a broken fragment.
 
 ---
 
@@ -149,21 +172,33 @@ I forced the architecture to use a strictly localized `/venv` inside the persist
 
 # 🚀 What I would change with 4 more weeks
 
-If I were shipping this to real enterprise users, I would prioritize the following:
+If I were shipping this to real enterprise users, I would prioritize features that directly improve the user experience and data quality.
 
-### Speaker Diarization
+---
+
+## 1. Auto-Generated Summaries & Action Items
+
+Instead of waiting for the user to ask a question, the system would automatically run a background prompt as soon as the meeting finishes processing to generate:
+
+* A bulleted meeting summary
+* A list of action items
+* Ownership mapping ("Who needs to do what")
+
+In the real world, most users just want a quick recap of the meeting before diving into complex, specific Q&A.
+
+Providing an immediate summary gives instant value the second they open the app.
+
+
+## 2. Speaker Diarization
 
 Enhance the FFmpeg audio pipeline with `Pyannote.audio` to identify who is speaking, allowing users to query by specific meeting participants.
 
-### Chunked Video Streaming
+## 3. Chunked Video Streaming
 
 Currently, the system processes video contexts in large batches.
 
 I would implement adaptive bitrate streaming (`HLS`) and chunked asynchronous processing so users can start querying the first 10 minutes of a meeting while the last 50 minutes are still processing in the background.
 
-### Production Reverse Proxy
-
-I would replace the temporary Cloudflare Tunnel with an `Nginx` reverse proxy and `Gunicorn` workers to handle concurrent websocket connections for real-time transcription.
 
 ---
 
